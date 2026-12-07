@@ -4320,6 +4320,53 @@ def _remember_catalog_brief(guid: str) -> dict | None:
     return cb
 
 
+# 安卓分类「批次」游标：App 对 Directory 节点不发 page2，只能靠用户下拉刷新
+# 触发新的 page=1。这里把连续的 page=1 视为"刷新"，每次推给下一批，
+# 这样 300 条滑完后下拉一次就换新的一批，不会卡死在同一段。
+_MOBILE_BATCH: dict = {}
+_MOBILE_BATCH_RESET = 5 * 60.0   # 超过 5 分钟视为重新进入 → 从第一批开始
+
+
+def _mb_key(request, cat: str) -> tuple:
+    ip = ""
+    try:
+        ip = request.client.host if request.client else ""
+    except Exception:  # noqa: BLE001
+        pass
+    ua = ""
+    try:
+        ua = (request.headers.get("user-agent", "") or "")[:48]
+    except Exception:  # noqa: BLE001
+        pass
+    return (ip, ua, cat)
+
+
+def _mobile_batch_begin(request, cat: str) -> int:
+    """返回本批起始偏移。同一设备/分类在 5 分钟内再次 page=1 → 下一批。"""
+    try:
+        key = _mb_key(request, cat)
+        now = time.time()
+        st = _MOBILE_BATCH.get(key)
+        if st and (now - st.get("ts", 0)) < _MOBILE_BATCH_RESET:
+            return int(st.get("next") or 0)
+        return 0
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _mobile_batch_commit(request, cat: str, start: int, served: int) -> None:
+    """记下本批实际给了多少，下一批从 start+served 开始。"""
+    try:
+        key = _mb_key(request, cat)
+        _MOBILE_BATCH[key] = {"ts": time.time(),
+                              "next": int(start) + int(served)}
+        if len(_MOBILE_BATCH) > 200:
+            for k in list(_MOBILE_BATCH)[:100]:
+                _MOBILE_BATCH.pop(k, None)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _catalog_filter(rows: list[dict], body: dict) -> list[dict]:
     tags = body.get("tags")
     if isinstance(tags, dict):
@@ -6181,19 +6228,103 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
             else (page - 1) * page_size
         total = catalog.total(ccat)
         offset = max(0, min(offset, total))
-        briefs = await catalog.get_window(ccat, offset, page_size)
+        # 库根分类卡：必须作为列表「前缀」参与分页，不能替换整页。
+        # 旧实现 rows=_fc_cards; total=len(_fc_cards) 把 total 改成 12，
+        # 移动端据此认为整个库只有 12 项 → 上滑永不触发 page2 →
+        # 影片永远出不来，只有下拉刷新重取第 1 页才有反应。
+        _fc_cards = []
+        if not _fine and not _all:
+            try:
+                _fc_cards = _fine_category_cards(
+                    ccat, client, _fguid, mdb_name) or []
+            except Exception:
+                _fc_cards = []
+        _card_n = len(_fc_cards)
+        # 分类卡只在移动端并入首屏，Web/TV 维持原纯分类卡行为。
+        _merge_cards = bool(_card_n) and bool(
+            getattr(client, "is_mobile", False))
+        if _merge_cards:
+            if offset < _card_n:
+                _head = _fc_cards[offset:offset + page_size]
+                _film_off = 0
+            else:
+                _head = []
+                _film_off = offset - _card_n
+            _film_lim = max(0, page_size - len(_head))
+        else:
+            _head = []
+            _film_off = offset
+            _film_lim = page_size
+
+        # 安卓 App 对 type=Directory 的节点**不做滚动翻页**（实测只发 page1，
+        # 之后永不发 page2）。所以这类节点必须"一屏给足"：首屏直接返回
+        # BIG 条，用户能连续上滑很久；下拉刷新（再次 page=1）自动换下一批。
+        _BIG = 300
+        _MOBILE_MIN = 40          # 低于这个数至少要等到有得看
+        _MOBILE_WAIT = 1.5        # 首屏最多等多久（秒）
+        _mob_fine = (getattr(client, "is_mobile", False) and _fine
+                     and not _card_n and not _all)
+        briefs = []
+        _batch_start = 0
+        if _mob_fine:
+            if offset == 0:
+                _batch_start = _mobile_batch_begin(request, ccat)
+                briefs = catalog.peek_window(ccat, _batch_start, _BIG)
+                if len(briefs) < _BIG:
+                    # 不在请求线程里同步跨源抓 300 条（会超时）：
+                    # 先排后台补数，再轮询内存，最多等 _MOBILE_WAIT 秒。
+                    catalog.prefetch_to(ccat, _batch_start + _BIG)
+                    _deadline = time.monotonic() + _MOBILE_WAIT
+                    _last_n, _last_ts = len(briefs), time.monotonic()
+                    while time.monotonic() < _deadline:
+                        await asyncio.sleep(0.15)
+                        briefs = catalog.peek_window(ccat, _batch_start, _BIG)
+                        if len(briefs) >= _BIG:
+                            break
+                        if len(briefs) > _last_n:
+                            _last_n, _last_ts = len(briefs), time.monotonic()
+                        elif len(briefs) >= _MOBILE_MIN and \
+                                time.monotonic() - _last_ts > 0.6:
+                            # 源站已无更多（或到底），别干等
+                            break
+                if not briefs and _batch_start > 0:
+                    # 已翻到尾部：回到第一批
+                    _batch_start = 0
+                    briefs = catalog.peek_window(ccat, 0, _BIG)
+                _mobile_batch_commit(request, ccat, _batch_start, len(briefs))
+            else:
+                briefs = await catalog.get_window(
+                    ccat, max(offset, _BIG), page_size)
+                _film_off = max(offset, _BIG)
+        elif _film_lim > 0:
+            briefs = await catalog.get_window(ccat, _film_off, _film_lim)
+        # 后台把下一批备好：滑完本批下拉刷新即秒开。
+        try:
+            if _mob_fine:
+                catalog.prefetch_to(ccat, _batch_start + _BIG * 2)
+            else:
+                catalog.prefetch_to(ccat, _film_off + page_size * 2)
+        except Exception:  # noqa: BLE001
+            pass
         rows = _catalog_filter([_catalog_card(b, ccat) for b in briefs], body)
         rows = clientmod.normalize_cards(rows, client)
-        if offset == 0 and not _fine and not _all:
-            # 库根第一页顶部嵌套视频分类目录；分类路由未就绪（冷启动重建中）
-            # 时自然为空，资源列表照常展示，绝不让库根/分类变空。
-            _fc_cards = _fine_category_cards(ccat, client, _fguid, mdb_name)
-            if _fc_cards:
-                # 一级目录纯分类：分类就绪后不再平铺未分类资源尾段。
-                rows = _fc_cards
-                total = len(_fc_cards)
+        if _merge_cards:
+            rows = _head + rows
+            # total 必须是真实总量（+分类卡数），App 才认为后面还有内容
+            total = total + _card_n
+        elif _card_n and offset == 0:
+            # Web/TV：一级目录纯分类（保持原行为）
+            rows = _fc_cards
+            total = len(_fc_cards)
         if offset == 0:
             warm_catalog_briefs(briefs[:18])
+            # 移动端一次给 300 条：先把前 80 张海报灌进磁盘缓存，
+            # 滑动时就近命中，不再逐张等远程图床。
+            try:
+                schedule_warm_posters(
+                    [r.get("poster") for r in rows if r.get("poster")], 80)
+            except Exception:  # noqa: BLE001
+                pass
             # 分类页首屏只预绑前 2 张可见线路卡：用户从分类点进影片时墙已
             # 有 1~2s 的搜索提前量，不必每次冷吃 3~4s。上限刻意压到 2，
             # 避免像独立库那样一次排队 8 部稀释源站/播放资源。
@@ -6241,20 +6372,39 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
         pass
     all_rows = _chart_rows_all(body, cat)
     page_size, start, end = _page_args(body, len(all_rows))
+    # 榜单库只有 140~160 条，一次给完最省事：安卓端首屏默认给 200 条
+    # （不足 200 就全给）。榜单是本地缓存不联网，给 200 条几乎不增加耗时，
+    # 反而减少 App 反复请求 page2/3 的次数。
+    _HOT_BIG = 200
+    _is_mob = bool(getattr(client, "is_mobile", False))
+    if _is_mob:
+        end = min(len(all_rows), start + max(page_size, _HOT_BIG))
     out_rows = all_rows[start:end]
     out_rows = clientmod.normalize_cards(out_rows, client)
     _hot_fc = _fine_category_cards(cat, client, _hg, mdb_name) \
         if start == 0 else []
     if _hot_fc:
-        # 一级目录只陈列分类目录（含全部资源入口），不再平铺未分类榜单尾段。
-        out_rows = _hot_fc
+        if _is_mob:
+            # 安卓：分类卡作为前缀并入首屏，total 保持真实总量，
+            # 否则 App 看到 total=12 就认为到底，永远刷不出影片。
+            _room = max(0, max(page_size, _HOT_BIG) - len(_hot_fc))
+            out_rows = _hot_fc + all_rows[0:_room]
+        else:
+            # 一级目录只陈列分类目录（含全部资源入口），不再平铺未分类榜单尾段。
+            out_rows = _hot_fc
     # 浏览海报墙不启动搜源/播放预热；仅显式详情或播放请求按需 join 本片任务。
+    try:
+        schedule_warm_posters(
+            [x.get("poster") for x in out_rows if x.get("poster")], 80)
+    except Exception:  # noqa: BLE001
+        pass
     _payload = {"code": 0, "msg": "", "data": {
         "mdb_name": mdb_name,
         "mdb_category": mdb_cat,
         "top_dir": "",
         "dir": "",
-        "total": len(_hot_fc) if _hot_fc else len(all_rows),
+        "total": ((len(_hot_fc) + len(all_rows)) if (_hot_fc and _is_mob)
+                  else (len(_hot_fc) if _hot_fc else len(all_rows))),
         "list": out_rows,
         "jump_list": None,
     }}
@@ -16310,6 +16460,131 @@ async def _poster_fetch(request: Request, url: str, headers: dict,
     raise RuntimeError("poster fetch failed")
 
 
+# ---------------- 海报磁盘缓存（首屏 300 张图不再逐张远程回源） ----------------
+# 原实现纯透传：换设备/清缓存/首次进库都要重新回源，实测单张 0.5~10s。
+# 移动端一次给 300 条时客户端会并发拉 300 张图，没有磁盘缓存首屏会长时间空白。
+_POSTER_CACHE_DIR = os.path.join(
+    os.environ.get("FNM_STATE_DIR")
+    or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                    "state"),
+    "poster_cache")
+_POSTER_CACHE_MAX = 30000      # 文件数上限，超出按 mtime 淘汰最旧 1/5
+_POSTER_WARM_INFLIGHT: set = set()
+
+
+def _pc_key(tok_path: str, landscape: bool) -> str:
+    import hashlib
+    raw = tok_path + ("|16x9" if landscape else "")
+    return hashlib.md5(raw.encode("utf-8")).hexdigest()
+
+
+def _pc_get(key: str):
+    """读缓存：返回 (bytes, ctype) 或 None。纯本地 IO，放线程池调用。"""
+    try:
+        base = os.path.join(_POSTER_CACHE_DIR, key)
+        if not os.path.exists(base + ".bin"):
+            return None
+        with open(base + ".bin", "rb") as f:
+            data = f.read()
+        try:
+            with open(base + ".meta", "r", encoding="utf-8") as f:
+                ctype = f.read().strip() or "image/jpeg"
+        except Exception:
+            ctype = "image/jpeg"
+        if not data:
+            return None
+        return data, ctype
+    except Exception:
+        return None
+
+
+def _pc_put(key: str, data: bytes, ctype: str) -> None:
+    try:
+        os.makedirs(_POSTER_CACHE_DIR, exist_ok=True)
+        base = os.path.join(_POSTER_CACHE_DIR, key)
+        tmp = base + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, base + ".bin")
+        with open(base + ".meta", "w", encoding="utf-8") as f:
+            f.write(ctype or "image/jpeg")
+        # 简单容量控制：超过上限清掉最旧的一批
+        if len(os.listdir(_POSTER_CACHE_DIR)) > _POSTER_CACHE_MAX * 2:
+            items = []
+            for name in os.listdir(_POSTER_CACHE_DIR):
+                try:
+                    items.append((os.path.getmtime(
+                        os.path.join(_POSTER_CACHE_DIR, name)), name))
+                except Exception:
+                    continue
+            items.sort()
+            for _, name in items[:max(1, len(items) // 5)]:
+                try:
+                    os.remove(os.path.join(_POSTER_CACHE_DIR, name))
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
+async def warm_posters(paths: list, limit: int = 60, conc: int = 8) -> None:
+    """后台预热海报：把列表里前 limit 张图先抓进磁盘缓存。"""
+    try:
+        want = [p for p in (paths or []) if p][:limit]
+        if not want:
+            return
+        sem = asyncio.Semaphore(conc)
+
+        async def one(path):
+            tok = path
+            marker = "online/"
+            if marker in tok:
+                tok = tok.split(marker, 1)[1]
+            tok = tok.split("?", 1)[0]
+            if tok in _POSTER_WARM_INFLIGHT:
+                return
+            key = _pc_key(tok, False)
+            if await asyncio.to_thread(_pc_get, key):
+                return
+            _POSTER_WARM_INFLIGHT.add(tok)
+            try:
+                async with sem:
+                    u, _p, _h, _s = _decode_poster_tok(tok)
+                    if not u.startswith("http"):
+                        return
+                    u = _normalize_poster_url(u)
+                    host = urllib.parse.urlsplit(u).netloc.lower()
+                    hd = {"User-Agent": "Mozilla/5.0"}
+                    if host.endswith("doubanio.com") or \
+                            host.endswith("douban.com"):
+                        hd["Referer"] = "https://movie.douban.com/"
+                    async with httpx.AsyncClient(
+                            timeout=httpx.Timeout(12.0), trust_env=False,
+                            follow_redirects=True) as cli:
+                        r = await cli.get(u, headers=hd)
+                        if r.status_code == 200 and r.content:
+                            ct = (r.headers.get("content-type") or "").lower()
+                            if not ct.startswith("image/"):
+                                ct = "image/jpeg"
+                            await asyncio.to_thread(
+                                _pc_put, key, r.content, ct)
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                _POSTER_WARM_INFLIGHT.discard(tok)
+
+        await asyncio.gather(*[one(p) for p in want], return_exceptions=True)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def schedule_warm_posters(paths: list, limit: int = 60) -> None:
+    try:
+        asyncio.get_event_loop().create_task(warm_posters(paths, limit))
+    except Exception:  # noqa: BLE001
+        pass
+
+
 async def _serve_online_poster(tok_path: str, request: Request) -> Response:
     # 兼容 /online/<token>.jpg 与官方图片前缀 /v/api/v1/sys/img/online/<token>.jpg
     # 机制对齐 v0.2.42：纯透传 + 浏览器 max-age 强缓存，服务端不做任何内存/磁盘缓存，
@@ -16326,6 +16601,13 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
     want_landscape = request.query_params.get("crop", "") in ("16x9", "1", "landscape")
     if not u.startswith("http"):
         return _poster_fallback()
+    # 磁盘缓存优先：命中直接返回，零回源
+    _pkey = _pc_key(tok_path, want_landscape)
+    _hit = await asyncio.to_thread(_pc_get, _pkey)
+    if _hit:
+        return Response(content=_hit[0], status_code=200, media_type=_hit[1],
+                        headers={"Cache-Control": "max-age=86400",
+                                 "Access-Control-Allow-Origin": "*"})
     # 签名 HEIC 封面（红果 human/comic/ai）→ 无签名 byteimg JPEG，Web 可渲染且不过期。
     u = _normalize_poster_url(u)
     want_badge = bool(pan_label) or health_grade is not None
@@ -16378,6 +16660,10 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
                     out_bytes, out_type = decorated, "image/jpeg"
         except Exception:  # noqa: BLE001
             pass
+    try:
+        await asyncio.to_thread(_pc_put, _pkey, out_bytes, out_type)
+    except Exception:  # noqa: BLE001
+        pass
     return Response(content=out_bytes, status_code=200,
                     media_type=out_type,
                     headers={"Cache-Control": "max-age=86400",

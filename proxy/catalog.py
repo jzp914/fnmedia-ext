@@ -441,8 +441,10 @@ async def _fetch_class_list(client: httpx.AsyncClient, source: dict) -> list[dic
 
 async def _fetch_category_page(client: httpx.AsyncClient, source: dict,
                                type_id, page: int,
-                               timeout: float = HTTP_TIMEOUT) -> tuple[list, int]:
+                               timeout: float = HTTP_TIMEOUT,
+                               fill: bool = True) -> tuple[list, int]:
     """Fetch a lightweight list page and its advertised page count."""
+    # `fill` 由 _load_page 传入（兼容旧调用签名）；列表页本身不补详情。
     data = await providers.cms_feed(
         client, _cms_listing_url(source), {"ac": "detail", "t": type_id, "pg": page}, timeout)
     return (data.get("list") or [], int(data.get("pagecount") or 0)) if data else ([], 0)
@@ -489,6 +491,19 @@ class Catalog:
         # "scope:cat" 已把源站分页翻到底（真实尾页）的标记；
         # 独立库用它判断“固定条数”是否该收敛为真实条数。
         self._dense_done: set[str] = set()
+        # 移动端一次要 300 条：并发 _extend_dense 会互相踩 _scanned_page 游标，
+        # 必须按 "scope:cat" 串行化（旧版踩踏表现为 dense 只补到 44 条）。
+        self._extend_locks: dict[str, asyncio.Lock] = {}
+        # "scope:cat" -> (dense_len, ts)：上次补数无新增（源站到底），冷却 6h
+        self._dense_stall: dict[str, tuple[int, float]] = {}
+        # "scope:cat" -> 已在后台预取的目标条数（防重复排队）
+        self._prefetch_pending: dict[str, int] = {}
+        # _save_pages_state 的节流时间戳。1.4.6 只在 reset() 里赋值，
+        # 首次启动保存会 AttributeError（后台任务异常刷日志、首屏快照丢盘）。
+        self._pages_saved = 0.0
+        # _save_dense 的节流时间戳：移动端密集缓冲变大后整包落盘很重，
+        # 必须限频（否则每次翻页后 2s 都写几十 MB）。
+        self._dense_saved = 0.0
         # (sid, cat) -> [备用叶子 route...]（首选分类探测失败时 rescue 得到）
         self._fallbacks: dict[tuple[str, str], list[dict]] = {}
         # standalone 独立库窗口的短时结果缓存：key=(scope, offset, limit)，
@@ -1439,7 +1454,14 @@ class Catalog:
         pc = self.pagecount(cat, scope)
         seen = self._seen_guids.setdefault(sk, set())
         dense = self._dense.setdefault(sk, [])
-        pg = self._scanned_page.get(sk, 0) + 1
+        # 旧版遗留的自愈：历史 state 里 `scanned` 可能被并发预取顶到末页，
+        # 而 dense 只有几十/几百条（实测 动作片 scanned=250 但 dense=200）。
+        # 此时从 scanned+1 开始翻永远拿空页，必须按 dense 实际长度回退游标。
+        _pg0 = int(self._scanned_page.get(sk, 0) or 0)
+        if _pg0 and len(dense) < _pg0 * PAGE_SIZE * 0.5:
+            _pg0 = max(0, len(dense) // max(1, PAGE_SIZE))
+            self._scanned_page[sk] = _pg0
+        pg = _pg0 + 1
         empty_streak = 0
         # 批宽3并发翻页（get_page 单飞/缓存复用）：22条首窗常需2页，
         # 串行两次跨源竞速=1.5~2s，并发后≈单页耗时。
@@ -1475,7 +1497,10 @@ class Catalog:
             pg = batch[-1] + 1
         self._dense_count[sk] = len(dense)
         try:
-            asyncio.get_event_loop().call_later(2.0, self._save_dense)
+            # 落盘是大文件同步 IO，丢到线程池执行，别堵事件循环
+            asyncio.get_running_loop().call_later(
+                2.0, lambda: asyncio.ensure_future(
+                    asyncio.to_thread(self._save_dense)))
         except Exception:
             pass
         return len(dense)
@@ -1495,6 +1520,77 @@ class Catalog:
         except Exception:
             pass
         return dense[offset:offset + limit]
+
+    # -------------------------------------------------- 移动端大批量首屏
+    # 安卓 App 对 type=Directory 节点只发 page1、永不发 page2（实测），
+    # 所以分类页必须"一屏给足 + 下拉换下一批"。以下三个方法由 app.py
+    # 的 _MOBILE_BATCH 逻辑调用，不改变 Web/TV 既有的逐页行为。
+    def peek_window(self, cat: str, offset: int, limit: int,
+                    scope: str = AGG_SCOPE) -> list[dict]:
+        """纯内存切片：不触发任何上游抓取，供移动端首屏零等待返回。"""
+        offset = max(0, int(offset))
+        limit = max(1, min(int(limit), 400))
+        dense = self._dense.get(self._scope_key(scope, cat)) or []
+        return dense[offset:offset + limit]
+
+    async def ensure_dense(self, cat: str, need_count: int,
+                           scope: str = AGG_SCOPE) -> int:
+        """把去重密集缓冲补到 need_count 条（按 (scope,cat) 串行化）。
+
+        并发调用会各自从头翻页并互相覆盖 `_scanned_page`（旧版实测把游标
+        顶飞后 dense 只剩 44 条），这里加锁并二次检查；上次补数无新增
+        （源站到底）则冷却 6 小时，避免每次都空转到 pagecount 上限。
+        """
+        sk = self._scope_key(scope, cat)
+        need_count = max(1, int(need_count))
+        lock = self._extend_locks.get(sk)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._extend_locks[sk] = lock
+        async with lock:
+            dense = self._dense.get(sk) or []
+            if len(dense) >= need_count:
+                return len(dense)
+            stall = self._dense_stall.get(sk)
+            if stall and stall[0] <= len(dense) \
+                    and (time.time() - stall[1]) < 6 * 3600:
+                return len(dense)
+            before = len(dense)
+            try:
+                n = await self._extend_dense(scope, cat, need_count)
+            except Exception:
+                n = len(self._dense.get(sk) or [])
+            if n <= before:
+                self._dense_stall[sk] = (n, time.time())
+            else:
+                self._dense_stall.pop(sk, None)
+            return n
+
+    def prefetch_to(self, cat: str, target: int,
+                    scope: str = AGG_SCOPE) -> None:
+        """后台把密集缓冲补到 target 条（非阻塞，失败静默）。
+
+        用户滑完本批前把下一批备好，下拉刷新即秒开；同一 key 只排一个
+        更大的目标，防止每次请求都堆一个后台任务抢源。
+        """
+        try:
+            sk = self._scope_key(scope, cat)
+            target = max(1, int(target))
+            if len(self._dense.get(sk) or []) >= target:
+                return
+            if int(self._prefetch_pending.get(sk) or 0) >= target:
+                return
+            self._prefetch_pending[sk] = target
+
+            async def _run():
+                try:
+                    await self.ensure_dense(cat, target, scope)
+                finally:
+                    if self._prefetch_pending.get(sk) == target:
+                        self._prefetch_pending.pop(sk, None)
+            _bg_task(_run())
+        except Exception:
+            pass
 
     async def get_page(self, cat: str, page: int, scope: str = AGG_SCOPE) -> list[dict]:
         """取某作用域某大类第 page 页（1 起）的可播放 brief 列表（已入库）。"""
@@ -1652,17 +1748,22 @@ class Catalog:
         return _os.path.join(d, "catalog_dense.json")
 
     def _save_dense(self) -> None:
-        """密集缓冲快照（每类前200条）：冷重启首窗/深页秒回，不必等跨源翻页。
+        """密集缓冲快照（每类前600条）：冷重启首窗/深页秒回，不必等跨源翻页。
 
-        L23：深度 44→200（约前9页）。扫描本就翻到该深度（_extend_dense），
-        快照只是把已抓到的行落盘，不新增任何上游请求；有界、非无界预热。"""
+        L23 把深度 44→200。移动端首屏要 300 条，但整包 brief 带 lines，
+        300 条实测 52MB（每 20s fsync 一次）——落盘深度保持 200 控制 IO，
+        更深的批次留在内存，下拉刷新/后台预取时再抓。
+        快照只落盘 _extend_dense 已抓到的行，不新增任何上游请求。"""
         import json as _json
         import os as _os
         import tempfile as _tf
         try:
             with self._lock:
+                if time.monotonic() - self._dense_saved < 20:
+                    return
                 snap = {k: v[:200] for k, v in list(self._dense.items())[:120] if v}
                 cur = dict(self._scanned_page)
+                self._dense_saved = time.monotonic()
             path = self._dense_path()
             _os.makedirs(_os.path.dirname(path), exist_ok=True)
             fd, tmp = _tf.mkstemp(dir=_os.path.dirname(path), suffix=".tmp")
